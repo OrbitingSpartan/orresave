@@ -1,5 +1,6 @@
 // Pokemon Colosseum and Pokemon XD (GameCube .gci), USA versions.
 import { NAMES } from './names.js';
+import { PLACES } from './places.js';
 import { SaveError, number, choice, shown } from './editor.js';
 
 const STATS = ['HP', 'Attack', 'Defence', 'Sp. Attack', 'Sp. Defence', 'Speed'];
@@ -146,7 +147,7 @@ class Pokemon {
 
 class Save {
   constructor(file, bytes, names) {
-    Object.assign(this, { file, view: view(bytes), items: names.items });
+    Object.assign(this, { file, bytes, view: view(bytes), items: names.items, place: '' });
     this.species = new Map(names.species.map(([id, ...rest]) => [id, rest]));
     this.moves = new Map(names.moves.map(([id, ...rest]) => [id, rest]));
     this.moveChoices = [NONE, ...names.moves.map(([id, name]) => [id, name])];
@@ -154,6 +155,8 @@ class Save {
   }
   open() {
     this.trainer = this.findTrainer();
+    this.regions = this.findLocation().map(([at, size]) => this.bytes.subarray(at, at + size)); // the map fields come first
+    this.home = this.regions.map(r => r.slice());
     this.party = [0, 1, 2, 3, 4, 5].map(i => new Pokemon(this, this.trainer + 0x30 + i * this.size)).filter(p => p.species);
     if (this.party.some(p => !this.species.has(p.species))) throw new SaveError('The party holds an unknown Pokemon.');
     return this;
@@ -172,10 +175,27 @@ class Save {
     }
     return out;
   }
+  location() {
+    const map = this.home.length && view(this.home[0]).getUint32(0);
+    if (!(map > 0 && map < 1000)) return shown('Start from', () => 'Cannot be changed in this save');
+    return choice('Start from', () => this.place, v => this.move(v), [['', 'Where you saved'], ...this.places.map(([id, , name]) => [id, name])]);
+  }
+  // Arrive at an entry point of another map, as if coming from the one you saved in.
+  move(place) {
+    this.regions.forEach((r, i) => r.set(this.home[i]));
+    this.place = place;
+    if (!place) return;
+    const [map, ...rest] = this.regions;
+    view(map).setUint32(0, place);
+    map.set(this.home[0].subarray(0, 4), 8);
+    map[12] = this.places.find(([id]) => id === place)[1];
+    rest.forEach(r => r.fill(0));
+  }
   sections() {
     const word = (label, o) => number(label, () => this.view.getInt32(this.trainer + o), v => this.view.setInt32(this.trainer + o, v), 0, 9999999);
     return [{ title: 'Trainer', groups: [{ title: 'Trainer', fields: [shown('Name', () => this.text(this.trainer)),
-      word('Money', this.money), word('Poke Coupons', this.money + 4)] }] }, ...this.party.map((p, i) => p.section(i + 1))];
+      word('Money', this.money), word('Poke Coupons', this.money + 4)] },
+      { title: 'Location', fields: [this.location()] }] }, ...this.party.map((p, i) => p.section(i + 1))];
   }
   pockets() {
     return this.bag.map(([title, offset, slots, kind]) => ({
@@ -199,7 +219,8 @@ class Save {
 }
 
 class ColosseumSave extends Save {
-  note = 'The game keeps three copies of a save. This is the newest one, and only this copy is changed.';
+  note = 'The game keeps three copies of a save. This is the newest one, and only this copy is changed. Moving to another place can skip or break story events.';
+  places = PLACES.colo;
   size = 0x138;
   wideIvs = true;
   money = 0xA84;
@@ -209,10 +230,12 @@ class ColosseumSave extends Save {
     ['Berries', 0x9BC, 46, BERRIES], ['Scents', 0xA74, 3, SCENTS]];
   isShadow(p) { return p.u16('shadow') !== 0 && p.u32('gauge') < 0x80000000; }
   findTrainer() { return 0x78; }
+  findLocation() { return [[0x24, 13]]; }
 }
 
 class XDSave extends Save {
-  note = 'XD support is untested on a real save. Keep your old file, and check the result in the game before you play on.';
+  note = 'XD support is untested on a real save. Keep your old file, and check the result in the game before you play on. Moving to another place can skip or break story events.';
+  places = PLACES.xd;
   size = 0xC4;
   wideIvs = false;
   money = 0x8E4;
@@ -225,6 +248,14 @@ class XDSave extends Save {
     const at = this.view.getUint16(0x44) + this.view.getUint16(0x46) * 0x10000 + 0xA8;
     if (at + 0x978 > XD_BODY) throw new SaveError('The section table in this save is damaged.');
     return at;
+  }
+  // The map fields, and the snapshot of the running scripts with the exact position. The game starts at the
+  // entry point when the snapshot is all zero, and writes one like that itself after the credits.
+  findLocation() {
+    const section = o => this.view.getUint16(o) + this.view.getUint16(o + 2) * 0x10000 + 0xA0;
+    const config = section(0x38), snapshot = section(0x74), size = this.view.getUint16(0x36);
+    if (config + 0x88 > XD_BODY || size !== 0xC800 || snapshot + size > XD_BODY) return [];
+    return [[config + 0x1C, 13], [snapshot, size]];
   }
 }
 
